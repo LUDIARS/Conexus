@@ -6,6 +6,9 @@ import { Queue } from './storage/queue.js';
 import type { Senders } from './ports.js';
 import { routeBinding } from './policy/route-binding.js';
 
+// Leave one hour for clock skew and the final request. Check again after a restart or a long Retry-After.
+const retryWindow = 23 * 3600000;
+
 export interface OutboundPayload { command: Command; credentialHash: string; binding: string }
 export async function dispatchOne(readConfig: () => Config, queue: Queue, senders: Senders): Promise<boolean> {
   const job = queue.next(); if (!job) return false;
@@ -20,14 +23,20 @@ export async function dispatchOne(readConfig: () => Config, queue: Queue, sender
     const bot = config.bots.find(b => b.id === route.bot && b.enabled);
     if (!bot) throw new BoundaryError('bot_disabled', 403);
     if (command.messageId && !queue.ownsMessage(service.id, route.id, command.messageId)) throw new BoundaryError('message_not_owned', 403);
+    if (bot.platform === 'line' && job.attempts > 0 && Date.now() - job.created >= retryWindow) {
+      queue.finish(job, 'uncertain', 'line_retry_window_elapsed');
+      return true;
+    }
     queue.start(job);
     const providerId = await senders[bot.platform](bot, route.destination, command, job.id);
     queue.finish(job, 'sent', 'provider_accepted', providerId);
   } catch (error) {
     if (error instanceof BoundaryError) queue.finish(job, 'failed', error.code);
     else if (error instanceof DeliveryError) {
-      const retry = error.retryAfterMs !== undefined && job.attempts < 7 && Date.now() - job.created < 23 * 3600000;
-      queue.finish(job, error.uncertain ? 'uncertain' : retry ? 'pending' : 'failed', error.code, null, error.retryAfterMs ?? 0);
+      const retry = error.retryAfterMs !== undefined && job.attempts < 7 && Date.now() - job.created < retryWindow;
+      // A lost response may be an accepted push. Never turn exhausted transport retries into confirmed failure.
+      const unknown = error.uncertain || (!retry && error.code === 'line_transport');
+      queue.finish(job, unknown ? 'uncertain' : retry ? 'pending' : 'failed', error.code, null, error.retryAfterMs ?? 0);
     } else {
       // Includes persistence failure after a provider response: never re-send blindly.
       queue.finish(job, 'uncertain', 'internal_delivery_failure');

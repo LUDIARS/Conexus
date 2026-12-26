@@ -93,3 +93,48 @@ test('queued delivery rechecks revocation and preserves uncertain results withou
     assert.equal(await dispatchOne(() => config, queue, senders), false); assert.equal(calls, 1);
   } finally { db.close(); rmSync(directory, { recursive: true }); }
 });
+
+test('LINE keeps the persisted UUID and body across restart and refuses a late retry', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'conexus-line-'));
+  const file = join(directory, 'jobs.sqlite');
+  let db = openDatabase(file);
+  const config = fixture();
+  const cipher = new PayloadCipher('ac'.repeat(32));
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const calls: { key: string; body: string }[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    calls.push({ key: new Headers(init.headers).get('X-Line-Retry-Key')!, body: String(init.body) });
+    return calls.length === 1
+      ? new Response(null, { status: 429, headers: { 'retry-after': '5' } })
+      : new Response(null, { status: 409, headers: { 'x-line-accepted-request-id': 'synthetic' } });
+  });
+  const { lineSend } = await import('../src/adapters/line.js');
+  const senders = { discord: lineSend, line: lineSend, slack: lineSend, webhook: lineSend, email: lineSend };
+  const payload = { command: { route: 'chat', operation: 'send', text: '合成' },
+    credentialHash: createHash('sha256').update(token).digest('hex'), binding: JSON.stringify(['line', 'user', null, null]) };
+  process.env.TEST_LINE_RETRY_FIXTURE = 'synthetic-fixture-token';
+  config.bots[0]!.tokenEnv = 'TEST_LINE_RETRY_FIXTURE';
+  try {
+    let queue = new Queue(db, cipher);
+    const job = queue.enqueue('one', 'chat', 'out', 'first', payload, 100);
+    await dispatchOne(() => config, queue, senders);
+    assert.equal(queue.find(job.id, 'one')?.state, 'pending');
+    db.close();
+    db = openDatabase(file);
+    queue = new Queue(db, cipher);
+    queue.recover();
+    now += 5000;
+    await dispatchOne(() => config, queue, senders);
+    assert.equal(queue.find(job.id, 'one')?.state, 'sent');
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[0], calls[1]);
+    assert.equal(calls[0]?.key, job.id);
+    const late = queue.enqueue('one', 'chat', 'out', 'late', payload, 100);
+    await dispatchOne(() => config, queue, { ...senders, line: async () => { throw new DeliveryError('line_transport', 86400000); } });
+    now += 86400000;
+    await dispatchOne(() => config, queue, senders);
+    assert.equal(queue.find(late.id, 'one')?.state, 'uncertain');
+    assert.equal(calls.length, 2);
+  } finally { delete process.env.TEST_LINE_RETRY_FIXTURE; db.close(); rmSync(directory, { recursive: true }); }
+});

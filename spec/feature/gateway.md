@@ -13,3 +13,7 @@
 対応: Discord guild channel のテキスト受信、interaction受信、テキスト送信/編集/削除。LINE message/postback受信とpush送信。
 SlackはSocket Modeによるmessage/block action/slash command受信とchat.postMessage/update/delete。App tokenとBot tokenは別のVault参照、team/channel/userを明示routeに照合する。特殊mentionはエスケープし、mrkdwn・自動展開を抑制する。
 未対応の添付、DM、channel/forum管理、slash command登録、LINE reply/画像/動画等は透過転送で回避せず拒否する。Concordia全機能切替はこの差分を解消するまで未完了。
+
+NX-QUEUE-02 の LINE push は最初から永続 job UUID を X-Line-Retry-Key として使う。
+再起動後も同一の暗号化 payload と宛先 binding を照合する。再試行を始める直前にも
+作成後 23 時間未満を要求し、超過または通信結果不明のまま上限到達なら uncertain とする。
